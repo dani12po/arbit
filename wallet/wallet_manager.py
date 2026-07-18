@@ -1,0 +1,113 @@
+"""
+wallet_manager.py -- Wallet and signing utilities.
+
+Private key is loaded from environment variable (never hardcoded).
+Supports multi-chain: creates web3 connection per chain on demand.
+"""
+
+import os
+from typing import Optional
+
+from web3 import Web3
+
+from logger import get_logger
+
+log = get_logger(__name__)
+
+
+class WalletManager:
+    def __init__(self, config: dict):
+        pk_env = config.get("wallet", {}).get("private_key_env", "ARB_PRIVATE_KEY")
+        raw_key = os.environ.get(pk_env, "")
+
+        if not raw_key:
+            log.warning(
+                f"[wallet] Private key env var '{pk_env}' not set. "
+                "Running in read-only / dry-run mode."
+            )
+            self._account = None
+            self._private_key = None
+        else:
+            from eth_account import Account  # type: ignore
+            self._account = Account.from_key(raw_key)
+            self._private_key = raw_key
+            log.info(f"[wallet] Loaded account: {self._account.address}")
+
+        self._rpc_cache: dict[int, Web3] = {}
+        self._config = config
+
+    @property
+    def address(self) -> Optional[str]:
+        return self._account.address if self._account else None
+
+    def get_web3(self, chain_id: int) -> Optional[Web3]:
+        """Return a Web3 instance for the given chain. Caches connections."""
+        if chain_id in self._rpc_cache:
+            return self._rpc_cache[chain_id]
+
+        rpc_url = self._get_rpc_url(chain_id)
+        if not rpc_url:
+            log.warning(f"[wallet] No RPC URL configured for chain {chain_id}")
+            return None
+
+        w3 = Web3(Web3.HTTPProvider(rpc_url))
+        # web3 v7+ handles POA chains natively -- no middleware injection needed
+        self._rpc_cache[chain_id] = w3
+        return w3
+
+    def _get_rpc_url(self, chain_id: int) -> str:
+        """
+        Get RPC URL for a chain. Check config first, then common public RPCs as fallback.
+        In production, configure your own RPC endpoints (Alchemy, Infura, etc.).
+        """
+        # Check config for Robinhood Chain
+        rh_config = self._config.get("robinhood_chain", {})
+        if chain_id == rh_config.get("chain_id") and rh_config.get("rpc_url"):
+            return rh_config["rpc_url"]
+
+        # Check environment variable overrides: RPC_CHAIN_<ID>
+        env_rpc = os.environ.get(f"RPC_CHAIN_{chain_id}", "")
+        if env_rpc:
+            return env_rpc
+
+        # Well-known public fallbacks (rate-limited -- use your own in production)
+        PUBLIC_RPCS = {
+            1: "https://eth.llamarpc.com",
+            10: "https://mainnet.optimism.io",
+            56: "https://bsc-dataseed.binance.org",
+            137: "https://polygon-rpc.com",
+            42161: "https://arb1.arbitrum.io/rpc",
+            8453: "https://mainnet.base.org",
+        }
+        return PUBLIC_RPCS.get(chain_id, "")
+
+    def sign_transaction(self, tx: dict) -> bytes:
+        """Sign a transaction dict and return raw signed bytes.
+
+        eth-account >= 0.13 renamed SignedTransaction.rawTransaction to
+        raw_transaction. Support both so signing works across versions.
+        """
+        if not self._account or not self._private_key:
+            raise RuntimeError("No private key loaded -- cannot sign transaction.")
+        from eth_account import Account  # type: ignore
+        signed = Account.sign_transaction(tx, self._private_key)
+        raw = getattr(signed, "raw_transaction", None)
+        if raw is None:
+            raw = getattr(signed, "rawTransaction", None)
+        if raw is None:
+            raise RuntimeError(
+                "SignedTransaction has neither raw_transaction nor rawTransaction "
+                f"(eth-account API changed). Attributes: {dir(signed)}"
+            )
+        return raw
+
+    def get_balance_wei(self, chain_id: int) -> int:
+        """Get native token balance in wei."""
+        w3 = self.get_web3(chain_id)
+        if not w3 or not self.address:
+            return 0
+        try:
+            return w3.eth.get_balance(self.address)
+        except Exception as e:
+            log.warning(f"[wallet] Balance check failed for chain {chain_id}: {e}")
+            return 0

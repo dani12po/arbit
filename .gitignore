@@ -1,0 +1,42 @@
+# Secrets — JANGAN pernah commit
+.env
+*.env
+*.pem
+*.key
+
+# Logs — bisa besar dan berisi data sensitif
+logs/
+*.log
+*.log.old
+*.log.bak
+*.jsonl
+*.csv
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+.pytest_cache/
+.mypy_cache/
+
+# Virtual environment
+venv/
+.venv/
+env/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Build
+dist/
+build/
+*.egg-info/
