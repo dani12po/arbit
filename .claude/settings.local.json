@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -m py_compile main.py logger.py core/*.py wallet/*.py)",
+      "Bash(python -c ' *)",
+      "Bash(python -m py_compile main.py logger.py)",
+      "Bash(PYTHONIOENCODING=utf-8 python -c ' *)",
+      "Bash(PYTHONIOENCODING=utf-8 COLUMNS=140 python -c ' *)",
+      "Bash(grep -oE \"net=\\\\\\\\$?-?[0-9]+\\\\\\\\.[0-9]+\")",
+      "Bash(sort -t= -k2 -n)",
+      "Bash(PYTHONIOENCODING=utf-8 timeout 120 python -c ' *)"
+    ]
+  }
+}

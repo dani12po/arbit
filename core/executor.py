@@ -331,44 +331,6 @@ async def _ensure_gas_on_chain(
         return False, f"Auto-fund gagal: {fund_result.get('reason', '?')}"
 
 
-def _is_circuit_open() -> bool:
-    if _circuit["paused_until"] > time.time():
-        remaining = int(_circuit["paused_until"] - time.time())
-        log.warning(f"[executor] [FAST] Circuit breaker OPEN -- paused for {remaining}s more")
-        return True
-    return False
-
-
-def _record_execution_result(
-    estimated_profit: float, actual_profit: float, threshold_pct: float
-) -> None:
-    """Update circuit breaker state based on execution accuracy."""
-    if estimated_profit <= 0:
-        return
-    miss_pct = abs(estimated_profit - actual_profit) / estimated_profit * 100
-    if miss_pct > threshold_pct:
-        _circuit["consecutive_misses"] += 1
-        log.warning(
-            f"[executor] Execution miss: estimated={estimated_profit:.2f}, "
-            f"actual={actual_profit:.2f} ({miss_pct:.1f}% off). "
-            f"Consecutive misses: {_circuit['consecutive_misses']}"
-        )
-    else:
-        _circuit["consecutive_misses"] = 0
-
-
-def _maybe_trip_circuit(config: dict) -> None:
-    max_misses = config.get("circuit_breaker_consecutive_misses", 3)
-    if _circuit["consecutive_misses"] >= max_misses:
-        pause = _circuit["pause_duration_sec"]
-        _circuit["paused_until"] = time.time() + pause
-        _circuit["consecutive_misses"] = 0
-        log.error(
-            f"[executor] [WARN] Circuit breaker TRIPPED -- "
-            f"bot paused for {pause}s due to {max_misses} consecutive execution misses."
-        )
-
-
 async def _approve_token_if_needed(
     w3,
     wallet: WalletManager,
@@ -668,7 +630,7 @@ async def execute_opportunity(
         )
     elapsed = time.time() - start_time
 
-    actual_profit = result.get("actual_net_usd", estimated_profit if dry_run else 0)
+    actual_profit = result.get("actual_profit_usd", estimated_profit if dry_run else 0)
 
     # Log execution record
     exec_record = {
@@ -687,6 +649,206 @@ async def execute_opportunity(
     log_execution(exec_record)
 
     # Update circuit breaker
+    if not dry_run and result.get("status") == "submitted":
+        _record_execution_result(estimated_profit, actual_profit, circuit_threshold_pct)
+        _maybe_trip_circuit(config)
+
+    return exec_record
+
+
+async def execute_rpc_cross_chain_opportunity(
+    config: dict,
+    wallet: WalletManager,
+    opportunity: dict,
+) -> dict:
+    """
+    Execute cross-chain arb opportunity yang ditemukan via RPC pricing.
+
+    Flow:
+      Dry-run  → log simulasi, return langsung, tidak sentuh chain
+      Live     → 1. Re-check harga via RPC (konfirmasi spread masih ada)
+                  2. Fetch bridge route dari LI.FI /advanced/routes
+                  3. Submit tx via _execute_lifi_route
+                  4. Log hasil
+    """
+    if _is_circuit_open():
+        return {"status": "skipped", "reason": "circuit_breaker_open"}
+
+    dry_run: bool    = config.get("dry_run", True)
+    chain_id: int    = opportunity["chain_id"]
+    symbol: str      = opportunity["symbol"]
+    direction: str   = opportunity.get("direction", "rh_to_src")
+    estimated_profit = float(opportunity.get("net_profit_usd",
+                             opportunity.get("estimated_profit_usd", 0)))
+    eth_in_raw: int  = opportunity.get("eth_in_raw", 0)
+    pair: dict       = opportunity.get("pair", {})
+
+    log.info(
+        f"[executor] {'[DRY-RUN] ' if dry_run else '[LIVE] '}RPC cross-chain: "
+        f"{symbol} {direction} chain {chain_id} | "
+        f"spread={opportunity.get('spread_pct', 0):+.3f}% "
+        f"net=+${estimated_profit:.4f}"
+    )
+
+    # ── DRY-RUN ──────────────────────────────────────────────────────────
+    if dry_run:
+        exec_record = {
+            "status":               "dry_run",
+            "type":                 "cross_chain_rpc",
+            "chain_id":             chain_id,
+            "symbol":               symbol,
+            "direction":            direction,
+            "spread_pct":           opportunity.get("spread_pct", 0),
+            "price_rh_usd":         opportunity.get("price_rh_usd", 0),
+            "price_src_usd":        opportunity.get("price_src_usd", 0),
+            "bridge_tier":          opportunity.get("bridge_tier", "?"),
+            "estimated_profit_usd": estimated_profit,
+            "actual_profit_usd":    estimated_profit,
+            "bridge_cost_usd":      opportunity.get("bridge_cost_usd", 0),
+            "gas_cost_usd":         opportunity.get("gas_cost_usd", 0),
+            "trade_size_usd":       opportunity.get("trade_size_usd", 0),
+            "dry_run":              True,
+        }
+        from logger import log_execution
+        log_execution(exec_record)
+        log.info(
+            f"[executor] [DRY-RUN] {symbol} spread={opportunity.get('spread_pct',0):+.3f}% "
+            f"net=+${estimated_profit:.4f} — SIMULASI OK"
+        )
+        return exec_record
+
+    # ── LIVE ─────────────────────────────────────────────────────────────
+    if not pair:
+        return {"status": "error", "reason": "No pair data in opportunity"}
+
+    from core.price_fetcher import get_eth_price_usd, _usd_to_token_units
+    from core.rpc_pricer import _price_token_on_chain
+    from core.bridge_router import get_best_route
+
+    eth_price = get_eth_price_usd()
+    trade_usd = opportunity.get("trade_size_usd", 5.0)
+    rh_chain_id = config["robinhood_chain"]["chain_id"]
+
+    # ── Step 1: Re-check harga live sebelum submit ────────────────────────
+    log.info(f"[executor] Re-checking live prices for {symbol} before bridge...")
+
+    w3_rh  = wallet.get_web3(rh_chain_id)
+    w3_src = wallet.get_web3(chain_id)
+
+    if not w3_rh or not w3_src:
+        return {"status": "error", "reason": f"No RPC for chain {rh_chain_id} or {chain_id}"}
+
+    p_rh_live, p_src_live = await asyncio.gather(
+        _price_token_on_chain(w3_rh,  rh_chain_id, pair["address_rh"],  pair["decimals"], trade_usd, eth_price),
+        _price_token_on_chain(w3_src, chain_id,    pair["address_src"], pair["decimals"], trade_usd, eth_price),
+        return_exceptions=True,
+    )
+
+    if isinstance(p_rh_live, Exception) or not p_rh_live:
+        return {"status": "aborted", "reason": "Re-check RH price failed"}
+    if isinstance(p_src_live, Exception) or not p_src_live:
+        return {"status": "aborted", "reason": "Re-check source price failed"}
+
+    p_rh  = p_rh_live["price_usd_per_token"]
+    p_src = p_src_live["price_usd_per_token"]
+    spread_live = (p_src - p_rh) / p_rh * 100 if p_rh > 0 else 0
+
+    # Bridge cost + gas
+    bridge_cost = opportunity.get("bridge_cost_usd", 0.30)
+    gas_cost    = opportunity.get("gas_cost_usd", 0.01)
+    total_cost  = bridge_cost + gas_cost
+
+    # Kalkulasi profit live
+    token_amount  = p_rh_live.get("token_out_normalized", trade_usd / max(p_rh, 0.0001))
+    gross_live    = token_amount * abs(p_src - p_rh)
+    net_live      = gross_live - total_cost
+
+    log.info(
+        f"[executor] Re-check live: RH=${p_rh:.5f} src=${p_src:.5f} "
+        f"spread={spread_live:+.3f}% gross=${gross_live:.4f} net=${net_live:.4f}"
+    )
+
+    min_profit = config.get("min_profit_threshold_usd", 0.03)
+    if net_live < min_profit:
+        log.info(
+            f"[executor] Spread hilang saat re-check (net=${net_live:.4f} < ${min_profit}) "
+            f"— batalkan bridge"
+        )
+        return {
+            "status": "aborted",
+            "reason": f"spread_evaporated: net=${net_live:.4f}",
+            "recheck_spread": spread_live,
+            "recheck_net": net_live,
+        }
+
+    # ── Step 2: Hitung from_amount_raw ───────────────────────────────────
+    if eth_in_raw <= 0:
+        if direction == "rh_to_src":
+            eth_in_raw = _usd_to_token_units(trade_usd, eth_price, 18)
+        else:
+            eth_in_raw = p_rh_live.get("token_out_raw", 0)
+            if eth_in_raw <= 0:
+                eth_in_raw = _usd_to_token_units(trade_usd, p_src, pair["decimals"])
+
+    # ── Step 3: Fetch bridge route dari LI.FI ────────────────────────────
+    log.info(f"[executor] Fetching bridge route LI.FI: {symbol} chain {rh_chain_id}→{chain_id}...")
+    route = await get_best_route(config, chain_id, pair, eth_in_raw, direction=direction)
+
+    if route is None:
+        log.warning(f"[executor] Tidak ada bridge route untuk {symbol} → chain {chain_id}")
+        return {"status": "skipped", "reason": "no_bridge_route"}
+
+    if not route.get("raw_route"):
+        return {"status": "error", "reason": "Bridge route tidak punya raw_route data"}
+
+    log.info(
+        f"[executor] Route: {route.get('tool_display','?')} tier={route.get('tier','?')} "
+        f"net_received=${route.get('net_received_usd', 0):.4f}"
+    )
+
+    # ── Step 4: Validasi route profit setelah bridge fee ─────────────────
+    route_net = route.get("net_received_usd", 0) - route.get("gas_cost_usd", 0)
+    if route_net < min_profit * 0.5:   # toleransi 50% dari threshold
+        log.info(
+            f"[executor] Route net=${route_net:.4f} terlalu rendah — batalkan"
+        )
+        return {"status": "aborted", "reason": f"route_net_too_low: ${route_net:.4f}"}
+
+    # ── Step 5: Execute via LI.FI ─────────────────────────────────────────
+    import aiohttp
+    lifi_api_base = config["lifi_api_base"]
+    start_time = time.time()
+    async with aiohttp.ClientSession() as session:
+        result = await _execute_lifi_route(
+            session, lifi_api_base, wallet, route, dry_run, config
+        )
+    elapsed = time.time() - start_time
+
+    actual_profit = result.get("actual_profit_usd", net_live if result.get("status") in ("submitted","dry_run") else 0)
+
+    exec_record = {
+        "type":              "cross_chain_rpc",
+        "chain_id":          chain_id,
+        "symbol":            symbol,
+        "direction":         direction,
+        "spread_pct":        round(spread_live, 4),
+        "price_rh_usd":      round(p_rh, 8),
+        "price_src_usd":     round(p_src, 8),
+        "bridge_tool":       route.get("tool", ""),
+        "bridge_tier":       route.get("tier", ""),
+        "estimated_profit_usd": estimated_profit,
+        "actual_profit_usd": actual_profit,
+        "bridge_cost_usd":   bridge_cost,
+        "gas_cost_usd":      route.get("gas_cost_usd", 0),
+        "execution_time_sec": round(elapsed, 2),
+        "dry_run":           dry_run,
+        **result,
+    }
+    from logger import log_execution
+    log_execution(exec_record)
+
+    # Update circuit breaker
+    circuit_threshold_pct = config.get("circuit_breaker_miss_threshold_pct", 30)
     if not dry_run and result.get("status") == "submitted":
         _record_execution_result(estimated_profit, actual_profit, circuit_threshold_pct)
         _maybe_trip_circuit(config)

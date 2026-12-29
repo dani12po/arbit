@@ -3,12 +3,12 @@ lifi_client.py — Centralized LI.FI API client.
 
 Handles:
 - API key header injection (x-lifi-api-key)
-- Global rate limiter: token bucket (max 5 req/s tanpa key, 15 req/s dengan key)
-- Exponential backoff + jitter saat dapat 429
-- Hard block hanya kalau sudah 3x 429 berturut-turut tanpa key
+- Rate limiter: TANPA delay buatan — cukup pakai semaphore + backoff saat 429
+- Saat 429: stop seketika, simpan waktu kena limit, lanjut otomatis setelah pulih
+- is_rate_limited_for() dipakai di token_cache untuk tau kapan boleh lanjut
 
-Set LIFI_API_KEY in .env or config to increase rate limits.
-Get free API key at: https://li.fi/api/
+Filosofi: jangan throttle sebelum kena limit. Kirim request secepat mungkin.
+Kalau 429 baru berhenti dan tunggu. Setelah pulih lanjut lagi.
 """
 
 import os
@@ -24,29 +24,32 @@ from logger import get_logger
 log = get_logger(__name__)
 
 # ── Rate limit state ──────────────────────────────────────────────────────────
-_rate_limited_until: float = 0.0
-_RATE_LIMIT_BACKOFF_SEC = 7200  # 2 jam — hanya aktif kalau no-key dan hit 429
+_rate_limited_until: float = 0.0          # hard-block (no-key 429)
+_backoff_until:      float = 0.0          # backoff sementara (with-key 429)
+_consecutive_429:    int   = 0
+_HARD_BLOCK_SEC = 60                       # tanpa key: block 1 menit
 
-# ── Global semaphore — satu semaphore dipakai seluruh aplikasi ────────────────
-# Dengan API key: maks 8 concurrent request
-# Tanpa API key : maks 3 concurrent request
-_global_sem: Optional[asyncio.Semaphore] = None
-_sem_lock = asyncio.Lock()
+# ── Semaphore — batasi concurrent requests ────────────────────────────────────
+# Dengan API key : 4 concurrent (LI.FI toleran terhadap burst kecil)
+# Tanpa API key  : 1 concurrent (hati-hati)
+_global_sem:   Optional[asyncio.Semaphore] = None
+_sem_capacity: int = 0
+_sem_lock      = asyncio.Lock()
 
-# ── Backoff tracker untuk 429 ─────────────────────────────────────────────────
-_consecutive_429: int = 0
-_backoff_until: float = 0.0          # pause sementara, bukan hard-block
-
-# Dengan API key: ratelimit LI.FI sekitar 30-60 rpm → ~0.5 req/s per client
-# Aman pakai 1 req per 200ms (5 req/s) → tidak akan kena 429
-_INTER_REQUEST_DELAY_WITH_KEY: float = 0.12   # ~8 req/s dengan key
-_INTER_REQUEST_DELAY_NO_KEY:   float = 0.5    # ~2 req/s tanpa key
+# ── Request lock untuk atomic last_request_time update ───────────────────────
 _last_request_time: float = 0.0
 _request_lock = asyncio.Lock()
 
+# Minimal gap antar request (ms) — sangat kecil, hanya mencegah burst dalam ms
+# Bukan throttle per se — biarkan LI.FI yang bilang stop via 429
+_MIN_GAP_WITH_KEY: float = 0.05   # 50ms — hampir tidak ada delay
+_MIN_GAP_NO_KEY:   float = 0.3    # 300ms tanpa key — sedikit lebih hati-hati
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _get_api_key(config: dict) -> str:
-    """Get LI.FI API key from env or config. Supports multiple key name variants."""
+    """Get LI.FI API key. Supports multiple env var names."""
     return (
         os.environ.get("LIFI_API_KEY", "")
         or os.environ.get("LIFI_NEXLINK_API_KEY", "")
@@ -57,101 +60,104 @@ def _get_api_key(config: dict) -> str:
 
 def _make_headers(config: dict) -> dict:
     key = _get_api_key(config)
-    if key:
-        return {"x-lifi-api-key": key}
-    return {}
+    return {"x-lifi-api-key": key} if key else {}
 
 
 def _reset_rate_limit() -> None:
-    """Call this when an API key is available — key bypasses the rate limit."""
     global _rate_limited_until, _consecutive_429, _backoff_until
     _rate_limited_until = 0.0
-    _consecutive_429 = 0
-    _backoff_until = 0.0
+    _consecutive_429    = 0
+    _backoff_until      = 0.0
 
 
 def is_rate_limited() -> bool:
+    """Hard-block aktif (tanpa key kena 429)."""
     return time.time() < _rate_limited_until
+
+
+def is_currently_backing_off() -> bool:
+    """Sedang dalam backoff sementara (dengan key kena 429)."""
+    return time.time() < _backoff_until
 
 
 def is_rate_limited_for(config: dict) -> bool:
-    """If API key is available, never hard-block."""
+    """
+    Return True jika SAAT INI tidak boleh kirim request.
+    - Dengan API key: hanya True selama backoff sementara
+    - Tanpa key     : True selama hard-block
+    """
     if _get_api_key(config):
-        return False
-    return time.time() < _rate_limited_until
+        return is_currently_backing_off()
+    return is_rate_limited()
 
 
 def get_rate_limit_remaining_sec() -> int:
-    remaining = _rate_limited_until - time.time()
-    return max(0, int(remaining))
+    """Sisa detik sampai boleh request lagi (worst-case dari kedua timer)."""
+    hard = max(0.0, _rate_limited_until - time.time())
+    back = max(0.0, _backoff_until      - time.time())
+    return int(max(hard, back))
 
 
 async def _get_semaphore(has_key: bool) -> asyncio.Semaphore:
-    """Lazy-init global semaphore. Recreate if key status changed."""
-    global _global_sem
+    """Lazy-init semaphore. 4 slot dengan key, 1 tanpa key."""
+    global _global_sem, _sem_capacity
     async with _sem_lock:
-        limit = 8 if has_key else 3
-        if _global_sem is None or _global_sem._value != limit:
-            _global_sem = asyncio.Semaphore(limit)
+        limit = 4 if has_key else 1
+        if _global_sem is None or _sem_capacity != limit:
+            _global_sem   = asyncio.Semaphore(limit)
+            _sem_capacity = limit
     return _global_sem
 
 
-async def _throttle(has_key: bool) -> None:
-    """
-    Enforce minimum inter-request delay globally (token bucket style).
-    Juga menunggu kalau sedang dalam backoff sementara akibat 429.
-    """
+async def _wait_min_gap(has_key: bool) -> None:
+    """Minimal gap antar request — hanya cegah burst dalam milidetik."""
     global _last_request_time
-
-    # Tunggu kalau sedang backoff akibat 429
-    now = time.time()
-    if _backoff_until > now:
-        wait = _backoff_until - now
-        log.debug(f"[lifi_client] Backoff {wait:.1f}s karena 429 sebelumnya")
-        await asyncio.sleep(wait)
-
     async with _request_lock:
-        now = time.time()
-        min_delay = _INTER_REQUEST_DELAY_WITH_KEY if has_key else _INTER_REQUEST_DELAY_NO_KEY
-        elapsed = now - _last_request_time
-        if elapsed < min_delay:
-            await asyncio.sleep(min_delay - elapsed)
+        now   = time.time()
+        gap   = _MIN_GAP_WITH_KEY if has_key else _MIN_GAP_NO_KEY
+        delta = now - _last_request_time
+        if delta < gap:
+            await asyncio.sleep(gap - delta)
         _last_request_time = time.time()
 
 
-def _handle_rate_limit(resp_status: int, has_key: bool) -> bool:
+def _on_429(has_key: bool) -> float:
     """
-    Returns True jika response adalah 429.
-    Dengan key: exponential backoff (2s, 4s, 8s … maks 60s), tidak hard-block.
-    Tanpa key  : hard-block 2 jam.
+    Catat 429, hitung waktu tunggu.
+    Return: detik yang harus ditunggu sebelum retry.
+    Dengan key : backoff eksponensial 5→10→20→40→120s, tidak hard-block.
+    Tanpa key  : hard-block _HARD_BLOCK_SEC.
     """
     global _rate_limited_until, _consecutive_429, _backoff_until
-    if resp_status != 429:
-        # Reset consecutive counter kalau request berhasil
-        _consecutive_429 = 0
-        return False
-
     _consecutive_429 += 1
 
     if has_key:
-        # Exponential backoff: 2^n detik, maks 60 detik
-        backoff = min(2 ** _consecutive_429, 60)
-        jitter = random.uniform(0, backoff * 0.3)
-        total = backoff + jitter
+        backoff = min(5 * (2 ** (_consecutive_429 - 1)), 120)
+        jitter  = random.uniform(0, backoff * 0.15)
+        total   = backoff + jitter
         _backoff_until = time.time() + total
         log.warning(
-            f"[lifi_client] 429 #{_consecutive_429} dengan API key — "
-            f"backoff {total:.1f}s (akan otomatis lanjut)"
+            f"[lifi_client] 429 #{_consecutive_429} (key) — "
+            f"backoff {total:.1f}s, lanjut otomatis setelah itu"
         )
+        return total
     else:
-        _rate_limited_until = time.time() + _RATE_LIMIT_BACKOFF_SEC
+        _rate_limited_until = time.time() + _HARD_BLOCK_SEC
         log.warning(
-            f"[lifi_client] 429 tanpa API key! Hard-block "
-            f"{_RATE_LIMIT_BACKOFF_SEC // 60} menit. "
-            f"Tambahkan LIFI_API_KEY ke .env untuk menghindari ini."
+            f"[lifi_client] 429 tanpa key — hard-block {_HARD_BLOCK_SEC}s. "
+            "Tambahkan LIFI_API_KEY ke .env"
         )
-    return True
+        return _HARD_BLOCK_SEC
 
+
+def _on_success() -> None:
+    """Reset backoff state setelah request berhasil."""
+    global _consecutive_429, _backoff_until
+    _consecutive_429 = 0
+    _backoff_until   = 0.0
+
+
+# ── Public HTTP methods ───────────────────────────────────────────────────────
 
 async def lifi_get(
     config: dict,
@@ -161,48 +167,53 @@ async def lifi_get(
     _retry: int = 0,
 ) -> Optional[dict]:
     """
-    GET request ke LI.FI API dengan:
-    - Throttle global (inter-request delay)
-    - Semaphore (max concurrent)
-    - Auto-retry sekali setelah 429 backoff
+    GET ke LI.FI API.
+    - Kirim langsung tanpa delay buatan
+    - Kalau 429: tunggu backoff lalu retry (maks 3x)
+    - Kalau hard-block aktif: return None langsung
     """
+    # Cek hard-block (tanpa key)
     if is_rate_limited():
-        log.debug(
-            f"[lifi_client] Skip {path} — hard rate-limited "
-            f"{get_rate_limit_remaining_sec()}s lagi"
-        )
+        log.debug(f"[lifi_client] Hard-blocked, skip {path} ({get_rate_limit_remaining_sec()}s)")
         return None
 
-    base = config.get("lifi_api_base", "https://li.quest/v1")
-    url = f"{base}{path}"
+    # Tunggu kalau sedang backoff dari 429 sebelumnya
+    if _backoff_until > time.time():
+        wait = _backoff_until - time.time()
+        log.debug(f"[lifi_client] Backoff {wait:.1f}s sebelum {path}")
+        await asyncio.sleep(wait + 0.1)
+
+    base    = config.get("lifi_api_base", "https://li.quest/v1")
+    url     = f"{base}{path}"
     headers = _make_headers(config)
     has_key = bool(headers)
-
-    sem = await _get_semaphore(has_key)
+    sem     = await _get_semaphore(has_key)
 
     async with sem:
-        await _throttle(has_key)
+        await _wait_min_gap(has_key)
         try:
             async with aiohttp.ClientSession(headers=headers) as session:
                 async with session.get(
-                    url, params=params, timeout=aiohttp.ClientTimeout(total=timeout)
+                    url, params=params,
+                    timeout=aiohttp.ClientTimeout(total=timeout),
                 ) as resp:
-                    if _handle_rate_limit(resp.status, has_key):
-                        # Auto-retry sekali setelah backoff (hanya dengan key)
-                        if has_key and _retry < 1:
-                            log.debug(f"[lifi_client] Retrying {path} setelah backoff...")
+                    if resp.status == 429:
+                        wait = _on_429(has_key)
+                        if has_key and _retry < 3:
+                            log.debug(f"[lifi_client] Retry {path} ({_retry+1}/3) setelah {wait:.1f}s")
+                            await asyncio.sleep(wait + 0.1)
                             return await lifi_get(config, path, params, timeout, _retry + 1)
                         return None
                     if resp.status in (400, 404, 422):
                         return None
                     resp.raise_for_status()
-                    _handle_rate_limit(200, has_key)  # reset consecutive counter
+                    _on_success()
                     return await resp.json()
         except asyncio.TimeoutError:
-            log.debug(f"[lifi_client] Timeout: {path}")
+            log.debug(f"[lifi_client] Timeout GET {path}")
             return None
         except Exception as e:
-            log.debug(f"[lifi_client] Error {path}: {e}")
+            log.debug(f"[lifi_client] Error GET {path}: {e}")
             return None
 
 
@@ -213,42 +224,42 @@ async def lifi_post(
     timeout: float = 20.0,
     _retry: int = 0,
 ) -> Optional[dict]:
-    """
-    POST request ke LI.FI API dengan throttle + semaphore + auto-retry.
-    """
+    """POST ke LI.FI API — sama seperti lifi_get tapi POST."""
     if is_rate_limited():
-        log.debug(
-            f"[lifi_client] Skip POST {path} — hard rate-limited "
-            f"{get_rate_limit_remaining_sec()}s lagi"
-        )
+        log.debug(f"[lifi_client] Hard-blocked, skip POST {path}")
         return None
 
-    base = config.get("lifi_api_base", "https://li.quest/v1")
-    url = f"{base}{path}"
+    if _backoff_until > time.time():
+        wait = _backoff_until - time.time()
+        await asyncio.sleep(wait + 0.1)
+
+    base    = config.get("lifi_api_base", "https://li.quest/v1")
+    url     = f"{base}{path}"
     headers = _make_headers(config)
     has_key = bool(headers)
-
-    sem = await _get_semaphore(has_key)
+    sem     = await _get_semaphore(has_key)
 
     async with sem:
-        await _throttle(has_key)
+        await _wait_min_gap(has_key)
         try:
             async with aiohttp.ClientSession(headers=headers) as session:
                 async with session.post(
-                    url, json=payload, timeout=aiohttp.ClientTimeout(total=timeout)
+                    url, json=payload,
+                    timeout=aiohttp.ClientTimeout(total=timeout),
                 ) as resp:
-                    if _handle_rate_limit(resp.status, has_key):
-                        if has_key and _retry < 1:
-                            log.debug(f"[lifi_client] Retrying POST {path} setelah backoff...")
+                    if resp.status == 429:
+                        wait = _on_429(has_key)
+                        if has_key and _retry < 3:
+                            await asyncio.sleep(wait + 0.1)
                             return await lifi_post(config, path, payload, timeout, _retry + 1)
                         return None
                     if resp.status in (400, 404, 422):
                         return None
                     resp.raise_for_status()
-                    _handle_rate_limit(200, has_key)
+                    _on_success()
                     return await resp.json()
         except asyncio.TimeoutError:
-            log.debug(f"[lifi_client] Timeout POST: {path}")
+            log.debug(f"[lifi_client] Timeout POST {path}")
             return None
         except Exception as e:
             log.debug(f"[lifi_client] Error POST {path}: {e}")
